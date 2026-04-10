@@ -1,0 +1,9 @@
+torch
+flash-attn
+liger-kernel
+transformers
+trl>=1.0.0
+datasets
+accelerate
+pyyaml
+wandb

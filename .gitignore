@@ -1,0 +1,15 @@
+.env
+
+# Large local caches and artifacts (not for Hub)
+cache/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.eggs/
+.wandb/
+*.swp
+.DS_Store
+
