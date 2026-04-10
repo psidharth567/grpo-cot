@@ -12,4 +12,5 @@ cache/
 .wandb/
 *.swp
 .DS_Store
+hf_cache_push.log
 
