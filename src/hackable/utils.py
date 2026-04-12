@@ -26,3 +26,8 @@ def import_from_path(path: str):
     module_name, symbol_name = path.split(":", maxsplit=1)
     module = importlib.import_module(module_name)
     return getattr(module, symbol_name)
+
+
+def configure_causal_lm_tokenizer(tokenizer) -> None:
+    """Batch generation with decoder-only models requires left padding."""
+    tokenizer.padding_side = "left"

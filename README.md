@@ -1,6 +1,6 @@
 # Neuralese / hackable GRPO baseline
 
-This repository is a **hackable GRPO-style training baseline** for math reasoning with a fixed chain-of-thought format: reasoning inside `<redacted_thinking>...</redacted_thinking>` and a final `\boxed{...}` answer. The design keeps **objectives**, **rewards**, and **data providers** in small pluggable modules so you can experiment without rewriting a monolithic trainer.
+This repository is a **hackable GRPO-style training baseline** for math reasoning with a fixed chain-of-thought format: reasoning inside `<think>...</think>` and a final `\boxed{...}` answer. The design keeps **objectives**, **rewards**, and **data providers** in small pluggable modules so you can experiment without rewriting a monolithic trainer.
 
 ## Repository layout
 
@@ -105,21 +105,24 @@ Configured under `objective.name: token_grpo` with `objective.kwargs` (see `src/
    - Total (before optional token-util term):
 
    \[
-   \texttt{correctness\_weight} \cdot r_c + \texttt{length\_penalty\_lambda} \cdot \text{interaction} + r_f + r_{\mathrm{util}}.
+   \texttt{correctness\_weight} \cdot r_c + \lambda_{\mathrm{eff}} \cdot \text{interaction} + r_f + r_{\mathrm{util}}.
    \]
 
-   If `strict_format_gate` is true and \(r_f \le 0.5\), the total is **`non_strict_penalty`** and the formula above is skipped.
+   Here \(\lambda_{\mathrm{eff}}\) is `effective_length_penalty_lambda(global_step)` (see below). If `strict_format_gate` is true and \(r_f \le 0.5\), the total is **`non_strict_penalty`** and the formula above is skipped.
 
 **Important knobs**
 
 | KWarg | Meaning |
 |-------|---------|
 | `enable_length_penalty` | When false, length reward is not registered; in weighted mode \(r_\ell\) is treated as 0. |
-| `length_penalty_lambda` | Scales the \(r_c \cdot r_\ell\) (or \(r_c \cdot r_\ell \cdot r_f\)) term in weighted mode. Sweeps often try e.g. 0.25, 0.5, 0.75, 1.0. |
+| `length_penalty_lambda` | Base \(\lambda\) for the interaction term in weighted mode (stage 1 of two-stage, or constant λ if no schedule). |
 | `correctness_weight` | Scales the standalone correctness term in weighted mode. |
 | `length_penalty_interaction` | `correctness_length` vs `correctness_length_format` (whether format enters the product). |
 | `strict_format_gate` / `non_strict_penalty` | Hard gate on format before crediting other terms. |
-| `stage2_length_penalty_lambda`, `stage2_start_epoch` | Stored on `TokenGRPOObjective` for **two-stage** schedules; **changing λ at epoch boundaries must be implemented in the trainer** (`combine_rewards` itself only reads the current `length_penalty_lambda` on the instance). |
+| `stage2_length_penalty_lambda`, `stage2_start_step` | **Weighted mode only.** After `global_step >= stage2_start_step`, use `stage2_length_penalty_lambda` instead of `length_penalty_lambda` for the interaction term. Mutually exclusive with `length_penalty_schedule_*`. |
+| `length_penalty_schedule_min`, `length_penalty_schedule_max`, `length_penalty_schedule_begin_ratio`, `length_penalty_schedule_end_ratio` | **Weighted mode only.** Let \(T=\) `TrainerState.max_steps`. Ramp \(\lambda_{\mathrm{eff}}\) from min to max while `global_step` is in `[round(begin_ratio·T), round(end_ratio·T))`; before that interval use min; from `end` onward use max. Mutually exclusive with stage-2 fields. |
+
+Training logs `objective/length_penalty_lambda` (the effective \(\lambda_{\mathrm{eff}}\) each reward batch).
 
 **YAML wiring example** (illustrative; paths depend on your repo):
 

@@ -7,7 +7,7 @@ from transformers import PreTrainedTokenizerBase
 
 # Inner reasoning body only (tags excluded from the masked span).
 THINK_INNER_RE = re.compile(
-    r"<redacted_thinking>(.*?)</redacted_thinking>", re.DOTALL
+    r"<think>(.*?)</think>", re.DOTALL
 )
 
 

@@ -15,7 +15,12 @@ class TokenGRPOObjective:
         correctness_weight: float = 1.0,
         length_penalty_lambda: float = 1.0,
         stage2_length_penalty_lambda: float | None = None,
-        stage2_start_epoch: float = 1.0,
+        stage2_start_step: int | None = None,
+        stage2_start_epoch: float | None = None,
+        length_penalty_schedule_min: float | None = None,
+        length_penalty_schedule_max: float | None = None,
+        length_penalty_schedule_begin_ratio: float | None = None,
+        length_penalty_schedule_end_ratio: float | None = None,
         length_penalty_interaction: str = "correctness_length",
         strict_format_gate: bool = True,
         non_strict_penalty: float = -1.0,
@@ -32,7 +37,71 @@ class TokenGRPOObjective:
             if stage2_length_penalty_lambda is None
             else float(stage2_length_penalty_lambda)
         )
-        self.stage2_start_epoch = float(stage2_start_epoch)
+        self.stage2_start_step = (
+            None if stage2_start_step is None else int(stage2_start_step)
+        )
+
+        sched_keys = (
+            length_penalty_schedule_min,
+            length_penalty_schedule_max,
+            length_penalty_schedule_begin_ratio,
+            length_penalty_schedule_end_ratio,
+        )
+        sched_set = sum(1 for x in sched_keys if x is not None)
+        if sched_set not in (0, 4):
+            raise ValueError(
+                "length_penalty_schedule_* requires all of: length_penalty_schedule_min, "
+                "length_penalty_schedule_max, length_penalty_schedule_begin_ratio, "
+                "length_penalty_schedule_end_ratio (fractions of total optimizer steps, 0..1)."
+            )
+        self.length_penalty_schedule_min = (
+            None if length_penalty_schedule_min is None else float(length_penalty_schedule_min)
+        )
+        self.length_penalty_schedule_max = (
+            None if length_penalty_schedule_max is None else float(length_penalty_schedule_max)
+        )
+        self.length_penalty_schedule_begin_ratio = (
+            None
+            if length_penalty_schedule_begin_ratio is None
+            else float(length_penalty_schedule_begin_ratio)
+        )
+        self.length_penalty_schedule_end_ratio = (
+            None
+            if length_penalty_schedule_end_ratio is None
+            else float(length_penalty_schedule_end_ratio)
+        )
+
+        if self._length_penalty_schedule_enabled():
+            br = self.length_penalty_schedule_begin_ratio
+            er = self.length_penalty_schedule_end_ratio
+            assert br is not None and er is not None
+            if not (0.0 <= br <= 1.0 and 0.0 <= er <= 1.0):
+                raise ValueError(
+                    "length_penalty_schedule_begin_ratio and length_penalty_schedule_end_ratio "
+                    "must be within [0, 1]."
+                )
+            if er < br:
+                raise ValueError(
+                    "length_penalty_schedule_end_ratio must be >= length_penalty_schedule_begin_ratio."
+                )
+
+        if stage2_start_epoch is not None:
+            raise ValueError(
+                "stage2_start_epoch is removed; use stage2_start_step (optimizer step at which "
+                "stage2_length_penalty_lambda applies)."
+            )
+
+        if self.stage2_length_penalty_lambda is not None and self.stage2_start_step is None:
+            raise ValueError(
+                "stage2_length_penalty_lambda requires stage2_start_step (training step to switch)."
+            )
+
+        if self._length_penalty_schedule_enabled() and self.stage2_length_penalty_lambda is not None:
+            raise ValueError(
+                "Use either length_penalty_schedule_* (ramp) or stage2_length_penalty_lambda / "
+                "stage2_start_step, not both."
+            )
+
         self.length_penalty_interaction = length_penalty_interaction
         self.strict_format_gate = bool(strict_format_gate)
         self.non_strict_penalty = float(non_strict_penalty)
@@ -50,6 +119,75 @@ class TokenGRPOObjective:
                 f"'{self.length_penalty_interaction}'. Allowed: {allowed}"
             )
 
+        if self.reward_mode == "additive":
+            if self._length_penalty_schedule_enabled():
+                raise ValueError(
+                    "length_penalty_schedule_* applies only to reward_mode=weighted_length_penalty."
+                )
+            if self.stage2_length_penalty_lambda is not None:
+                raise ValueError(
+                    "stage2_length_penalty_lambda applies only to reward_mode=weighted_length_penalty."
+                )
+
+    def _length_penalty_schedule_enabled(self) -> bool:
+        return (
+            self.length_penalty_schedule_min is not None
+            and self.length_penalty_schedule_max is not None
+            and self.length_penalty_schedule_begin_ratio is not None
+            and self.length_penalty_schedule_end_ratio is not None
+        )
+
+    def _schedule_step_bounds(self, trainer_state) -> tuple[int, int] | None:
+        """Map schedule ratios to absolute steps using TrainerState.max_steps."""
+        if trainer_state is None:
+            return None
+        total = int(getattr(trainer_state, "max_steps", 0) or 0)
+        if total <= 0:
+            return None
+        br = self.length_penalty_schedule_begin_ratio
+        er = self.length_penalty_schedule_end_ratio
+        if br is None or er is None:
+            return None
+        begin = int(round(float(br) * total))
+        end = int(round(float(er) * total))
+        begin = max(0, min(begin, total))
+        end = max(0, min(end, total))
+        return begin, end
+
+    def effective_length_penalty_lambda(
+        self, global_step: int | None, *, trainer_state=None
+    ) -> float:
+        """λ used to scale the length interaction term in weighted_length_penalty mode."""
+        step = 0 if global_step is None else max(0, int(global_step))
+
+        if self._length_penalty_schedule_enabled():
+            return self._scheduled_length_penalty_lambda(step, trainer_state)
+
+        if self.stage2_length_penalty_lambda is not None:
+            assert self.stage2_start_step is not None
+            if step >= self.stage2_start_step:
+                return float(self.stage2_length_penalty_lambda)
+            return float(self.length_penalty_lambda)
+
+        return float(self.length_penalty_lambda)
+
+    def _scheduled_length_penalty_lambda(self, step: int, trainer_state) -> float:
+        lo = self.length_penalty_schedule_min
+        hi = self.length_penalty_schedule_max
+        assert lo is not None and hi is not None
+        bounds = self._schedule_step_bounds(trainer_state)
+        if bounds is None:
+            return float(lo)
+        a, b = bounds
+        if step < a:
+            return float(lo)
+        if step >= b:
+            return float(hi)
+        if b <= a:
+            return float(hi)
+        t = (step - a) / (b - a)
+        return float(lo + t * (hi - lo))
+
     def reward_names(self) -> list[str]:
         names = [
             "format_tag_reward",
@@ -62,21 +200,30 @@ class TokenGRPOObjective:
         return names
 
     def combine_rewards(
-        self, reward_outputs: dict[str, list[float]], objective_extra: list[float]
+        self,
+        reward_outputs: dict[str, list[float]],
+        objective_extra: list[float],
+        *,
+        global_step: int | None = None,
+        trainer_state=None,
     ) -> list[float]:
         format_scores = reward_outputs.get("format_tag_reward", [])
         del objective_extra
 
         if self.reward_mode == "additive":
-            sources = list(reward_outputs.values())
-            if not sources:
+            if not reward_outputs:
                 return []
-            width = len(sources[0])
+            width = len(list(reward_outputs.values())[0])
             totals = [0.0] * width
-            for scores in sources:
+            for name, scores in reward_outputs.items():
                 if len(scores) != width:
                     raise ValueError("Reward functions returned inconsistent lengths.")
-                totals = [a + b for a, b in zip(totals, scores, strict=True)]
+                weight = 1.0
+                if name == "gsm8k_correctness_reward":
+                    weight = self.correctness_weight
+                elif name == "length_penalty_reward":
+                    weight = self.length_penalty_lambda
+                totals = [a + b * weight for a, b in zip(totals, scores, strict=True)]
             if self.strict_format_gate:
                 gated: list[float] = []
                 for idx, total in enumerate(totals):
@@ -108,6 +255,7 @@ class TokenGRPOObjective:
         if len(token_utilisation_scores) != len(correctness_scores):
             raise ValueError("token_utilisation_reward must align with core rewards.")
 
+        lam = self.effective_length_penalty_lambda(global_step, trainer_state=trainer_state)
         totals: list[float] = []
         for idx in range(len(correctness_scores)):
             r_correctness = float(correctness_scores[idx])
@@ -121,7 +269,7 @@ class TokenGRPOObjective:
                 interaction *= r_format
             total = (
                 self.correctness_weight * r_correctness
-                + self.length_penalty_lambda * interaction
+                + lam * interaction
                 + r_format
                 + float(token_utilisation_scores[idx])
             )

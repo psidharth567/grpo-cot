@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .registry import register_reward
+from .utils import configure_causal_lm_tokenizer
 
 NUMBER_RE = re.compile(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?")
 FRAC_RE = re.compile(r"^([-+]?\d+)\s*/\s*([-+]?\d+)$")
@@ -139,12 +140,14 @@ def _cached_tokenizer(
 ):
     from transformers import AutoTokenizer
 
-    return AutoTokenizer.from_pretrained(
+    tok = AutoTokenizer.from_pretrained(
         tokenizer_name,
         cache_dir=cache_dir,
         trust_remote_code=trust_remote_code,
         local_files_only=True,
     )
+    configure_causal_lm_tokenizer(tok)
+    return tok
 
 
 def _think_length_tokens(
@@ -363,11 +366,3 @@ def token_utilisation_reward(
         else:
             rewards.append(1.0 if train_correct else 0.0)
     return rewards
-
-    return scores
-
-    return scores
-
-    return scores
-
-    return scores

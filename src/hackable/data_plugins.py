@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import shutil
+import warnings
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -28,6 +31,58 @@ def _serialized_hf_dataset_download():
         yield
 
 
+def _repair_incomplete_builder_cache(cache_dir: str) -> None:
+    """
+    Hugging Face ``datasets`` may expect a builder hash directory that has *.arrow files
+    from an older download but no ``dataset_info.json``. A sibling hash can hold the
+    metadata; copying it restores offline loads (common for ``openai/gsm8k``).
+    """
+    root = Path(cache_dir)
+    if not root.is_dir():
+        return
+    for dataset_dir in root.iterdir():
+        if not dataset_dir.is_dir() or not dataset_dir.name.endswith("___gsm8k"):
+            continue
+        main_dir = dataset_dir / "main"
+        if not main_dir.is_dir():
+            continue
+        for version_dir in main_dir.iterdir():
+            if not version_dir.is_dir():
+                continue
+            hash_dirs = [p for p in version_dir.iterdir() if p.is_dir()]
+            if len(hash_dirs) < 2:
+                continue
+            complete: list[Path] = []
+            incomplete: list[Path] = []
+            for h in hash_dirs:
+                info = h / "dataset_info.json"
+                train_a = h / "gsm8k-train.arrow"
+                test_a = h / "gsm8k-test.arrow"
+                if train_a.is_file() and test_a.is_file() and info.is_file():
+                    complete.append(h)
+                elif train_a.is_file() and test_a.is_file() and not info.is_file():
+                    incomplete.append(h)
+            if not complete or not incomplete:
+                continue
+            src_info = complete[0] / "dataset_info.json"
+            if not src_info.is_file():
+                continue
+            for inc in incomplete:
+                dst = inc / "dataset_info.json"
+                if dst.is_file():
+                    continue
+                try:
+                    shutil.copy2(src_info, dst)
+                    warnings.warn(
+                        f"Copied dataset_info.json from {complete[0].name} into {inc.name} "
+                        f"under {version_dir} so offline dataset loads succeed.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                except OSError:
+                    pass
+
+
 def _load_hf_split(
     path: str,
     split: str,
@@ -36,28 +91,56 @@ def _load_hf_split(
 ):
     from datasets import load_dataset
 
+    def _one(cache_root: str | None):
+        if config_name is not None:
+            return load_dataset(path, config_name, split=split, cache_dir=cache_root)
+        return load_dataset(path, split=split, cache_dir=cache_root)
+
+    extra = os.environ.get("HF_DATASETS_CACHE")
+    ordered_roots: list[str | None] = []
+    for root in (cache_dir, extra, None):
+        if root is not None and str(root).strip() == "":
+            continue
+        if root in ordered_roots:
+            continue
+        ordered_roots.append(root)
+
+    tried: list[str] = []
+    last_exc: BaseException | None = None
     with _serialized_hf_dataset_download():
-        try:
-            if config_name is not None:
-                return load_dataset(path, config_name, split=split, cache_dir=cache_dir)
-            return load_dataset(path, split=split, cache_dir=cache_dir)
-        except FileNotFoundError as exc:
-            if not cache_dir:
-                raise RuntimeError(
-                    "Hugging Face dataset files are missing from the default cache. "
-                    "Run once with HF_DATASETS_OFFLINE=0 (or download the dataset), "
-                    "or set HF_HOME / HF_DATASETS_CACHE to a populated cache."
-                ) from exc
+        for cache_root in ordered_roots:
+            if cache_root is not None:
+                _repair_incomplete_builder_cache(cache_root)
+            else:
+                try:
+                    from datasets.config import HF_DATASETS_CACHE as _hf_ds_cache
+
+                    _repair_incomplete_builder_cache(str(_hf_ds_cache))
+                except Exception:
+                    pass
+            label = cache_root if cache_root is not None else "default_hf_datasets_cache"
             try:
-                if config_name is not None:
-                    return load_dataset(path, config_name, split=split, cache_dir=None)
-                return load_dataset(path, split=split, cache_dir=None)
-            except FileNotFoundError as exc2:
-                raise RuntimeError(
-                    "Could not load the dataset from the experiment cache_dir or the default HF cache. "
-                    "Seed ~/.cache/huggingface/datasets (or your HF_HOME) with HF_DATASETS_OFFLINE=0, "
-                    "or point storage.cache_dir at a shared cache that already contains the dataset."
-                ) from exc2
+                return _one(cache_root)
+            except FileNotFoundError as exc:
+                last_exc = exc
+                tried.append(label)
+                continue
+
+    eg = (
+        f"load_dataset({path!r}, {config_name!r}, split={split!r}, cache_dir={cache_dir!r})"
+        if config_name is not None
+        else f"load_dataset({path!r}, split={split!r}, cache_dir={cache_dir!r})"
+    )
+    hint = (
+        f"Could not load Hugging Face dataset path={path!r} split={split!r}. "
+        f"Tried cache roots: {tried}. "
+        "Eval uses GSM8K split 'test' (training uses 'train'); ensure the 'test' split is cached. "
+        "If a cache folder has *.arrow but is missing dataset_info.json for the builder hash your "
+        "`datasets` version expects, re-download once with HF_DATASETS_OFFLINE=0 HF_HUB_OFFLINE=0, "
+        "or copy dataset_info.json from a complete sibling hash directory under the same dataset. "
+        f"Example: {eg}."
+    )
+    raise RuntimeError(hint) from last_exc
 
 
 PROMPT_PREFIX = (

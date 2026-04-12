@@ -11,8 +11,9 @@ from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import hackable  # noqa: F401
+from hackable.attn_utils import maybe_disable_cudnn_sdp, resolve_attn_implementation
 from hackable import reward_plugins as reward_plugins_mod
-from hackable.utils import resolve_repo_path
+from hackable.utils import configure_causal_lm_tokenizer, resolve_repo_path
 
 
 THINKING_SYSTEM_PROMPT = (
@@ -131,6 +132,7 @@ def _load_math_level_rows(
 @torch.no_grad()
 def main() -> None:
     rank, world_size, local_rank = _init_distributed()
+    maybe_disable_cudnn_sdp()
 
     base_cfg = _load_yaml(str(resolve_repo_path(os.environ["BASE_CONFIG"])))
     model_dir = os.environ.get("MODEL_DIR") or os.environ.get("MODEL_PATH")
@@ -162,15 +164,17 @@ def main() -> None:
     )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    # Decoder-only safe.
-    tokenizer.padding_side = "left"
+    configure_causal_lm_tokenizer(tokenizer)
 
     dtype = torch.bfloat16 if bool(base_cfg.get("trainer", {}).get("bf16", True)) else torch.float16
+    model_cfg = base_cfg.get("model") or {}
+    attn_impl = resolve_attn_implementation(model_cfg.get("attn_implementation"))
     model = AutoModelForCausalLM.from_pretrained(
         str(resolved_model_dir),
-        trust_remote_code=bool(base_cfg.get("model", {}).get("trust_remote_code", False)),
+        trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
         cache_dir=models_cache,
         torch_dtype=dtype,
+        attn_implementation=attn_impl,
         local_files_only=True,
     )
     if torch.cuda.is_available():

@@ -12,10 +12,11 @@ import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import hackable  # noqa: F401
+from hackable.attn_utils import maybe_disable_cudnn_sdp, resolve_attn_implementation
 from hackable.data_plugins import GSM8KProvider
 from hackable.paths import resolve_storage_path, storage_layout
 from hackable.reward_plugins import gsm8k_correctness_reward
-from hackable.utils import resolve_repo_path
+from hackable.utils import configure_causal_lm_tokenizer, resolve_repo_path
 
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
@@ -115,7 +116,9 @@ def evaluate_one_model(
     max_prompt_len = int(generation.get("max_prompt_length", 512))
     max_completion_len = int(generation.get("max_completion_length", 256))
     model_name_fallback = str(base_cfg["model"]["name"])
-    trust_remote_code = bool(base_cfg.get("model", {}).get("trust_remote_code", False))
+    model_cfg = base_cfg.get("model") or {}
+    trust_remote_code = bool(model_cfg.get("trust_remote_code", False))
+    attn_impl = resolve_attn_implementation(model_cfg.get("attn_implementation"))
     dtype = _model_dtype(base_cfg)
     datasets_cache, models_cache = _get_cache_paths(base_cfg)
 
@@ -131,6 +134,7 @@ def evaluate_one_model(
     refs = [sample.target for sample in local_samples]
     metadata = [sample.metadata for sample in local_samples]
 
+    maybe_disable_cudnn_sdp()
     try:
         tokenizer = AutoTokenizer.from_pretrained(
             str(model_dir),
@@ -145,12 +149,14 @@ def evaluate_one_model(
             cache_dir=str(models_cache),
             local_files_only=True,
         )
+    configure_causal_lm_tokenizer(tokenizer)
 
     model = AutoModelForCausalLM.from_pretrained(
         str(model_dir),
         trust_remote_code=trust_remote_code,
         cache_dir=str(models_cache),
         torch_dtype=dtype,
+        attn_implementation=attn_impl,
         local_files_only=True,
     )
     if torch.cuda.is_available():

@@ -13,6 +13,8 @@ from .utils import resolve_repo_path
 class ModelConfig:
     name: str
     trust_remote_code: bool = False
+    # Transformers attn_implementation; default requests FlashAttention-2 (see hackable.attn_utils). null = resolve default (flash, else eager).
+    attn_implementation: str | None = "flash_attn"
     load_in_4bit: bool = False
     use_lora_adapters: bool = False
     lora_r: int = 16

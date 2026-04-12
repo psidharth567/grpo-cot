@@ -9,7 +9,6 @@ continues for the boxed answer.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,10 +19,11 @@ import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 import hackable  # noqa: F401
+from hackable.attn_utils import maybe_disable_cudnn_sdp, resolve_attn_implementation
 from hackable.data_plugins import GSM8KProvider
 from hackable.paths import resolve_storage_path, storage_layout
 from hackable.reward_plugins import gsm8k_correctness_reward
-from hackable.utils import resolve_repo_path
+from hackable.utils import configure_causal_lm_tokenizer, resolve_repo_path
 
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
@@ -94,16 +94,6 @@ def _resolve_local_model_dir(base_cfg: dict, model_dir: str) -> Path:
     if prefixed.exists():
         return prefixed
     raise FileNotFoundError(f"Model directory not found: {model_dir}")
-
-
-def _flash_attn_impl() -> str:
-    if importlib.util.find_spec("flash_attn") is not None:
-        try:
-            __import__("flash_attn")
-            return "flash_attention_2"
-        except Exception:
-            pass
-    return "sdpa"
 
 
 @torch.no_grad()
@@ -192,12 +182,15 @@ def main() -> None:
     args = parser.parse_args()
 
     rank, world_size, local_rank = _init_distributed()
+    maybe_disable_cudnn_sdp()
     base_cfg = _load_yaml(str(resolve_repo_path(args.config)))
     model_dir = _resolve_local_model_dir(base_cfg, args.model_path)
     datasets_cache, models_cache = _get_cache_paths(base_cfg)
     dtype = _model_dtype(base_cfg)
     model_name_fallback = str(base_cfg["model"]["name"])
-    trust_remote_code = bool(base_cfg.get("model", {}).get("trust_remote_code", True))
+    model_cfg = base_cfg.get("model") or {}
+    trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
+    attn_impl = resolve_attn_implementation(model_cfg.get("attn_implementation"))
     max_prompt_len = int(base_cfg.get("generation", {}).get("max_prompt_length", 512))
 
     local_files_only = os.environ.get("LOCAL_FILES_ONLY", "0").strip() in ("1", "true", "True")
@@ -216,6 +209,7 @@ def main() -> None:
             cache_dir=str(models_cache),
             local_files_only=local_files_only,
         )
+    configure_causal_lm_tokenizer(tokenizer)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -225,7 +219,7 @@ def main() -> None:
         cache_dir=str(models_cache),
         torch_dtype=dtype,
         local_files_only=local_files_only,
-        attn_implementation=_flash_attn_impl(),
+        attn_implementation=attn_impl,
     )
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)

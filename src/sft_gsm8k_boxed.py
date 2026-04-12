@@ -15,7 +15,6 @@ Launch with Accelerate DDP, e.g. 7 GPUs::
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 from pathlib import Path
 
@@ -25,9 +24,10 @@ from datasets import Dataset, load_dataset
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
 from trl import SFTConfig, SFTTrainer
 
+from hackable.attn_utils import maybe_disable_cudnn_sdp, resolve_attn_implementation
 from hackable.paths import ensure_storage_layout
 from hackable.reward_plugins import _extract_reference_answer_text, gsm8k_correctness_reward
-from hackable.utils import resolve_repo_path
+from hackable.utils import configure_causal_lm_tokenizer, resolve_repo_path
 
 
 USER_INSTRUCTION = (
@@ -75,12 +75,16 @@ def _local_config_has_model_type(weights_dir: Path) -> bool:
 
 
 def _load_tokenizer(weights_dir: Path, hub_model_id: str) -> AutoTokenizer:
+    tok: AutoTokenizer | None = None
     if (weights_dir / "tokenizer.json").is_file() or (weights_dir / "tokenizer_config.json").is_file():
         try:
-            return AutoTokenizer.from_pretrained(str(weights_dir), trust_remote_code=True)
+            tok = AutoTokenizer.from_pretrained(str(weights_dir), trust_remote_code=True)
         except Exception:
-            pass
-    return AutoTokenizer.from_pretrained(hub_model_id, trust_remote_code=True)
+            tok = None
+    if tok is None:
+        tok = AutoTokenizer.from_pretrained(hub_model_id, trust_remote_code=True)
+    configure_causal_lm_tokenizer(tok)
+    return tok
 
 
 def _ensure_pad_token(tokenizer: AutoTokenizer) -> int:
@@ -194,16 +198,6 @@ def _load_causal_lm_for_sft(
     return AutoModelForCausalLM.from_pretrained(local, config=config, **kwargs)
 
 
-def _flash_attn_impl() -> str:
-    if importlib.util.find_spec("flash_attn") is not None:
-        try:
-            __import__("flash_attn")
-            return "flash_attention_2"
-        except Exception:
-            pass
-    return "sdpa"
-
-
 def _build_prompt_completion_dataset(
     split: str,
     dataset_cache: str | None,
@@ -255,13 +249,13 @@ def _eval_gsm8k_boxed(
         model_dir,
         hub_model_id,
         torch_dtype=torch.bfloat16,
-        attn_implementation=_flash_attn_impl(),
+        attn_implementation=resolve_attn_implementation(None),
     )
     if n_pad_added > 0:
         model.resize_token_embeddings(len(tokenizer))
     model.to(device)
     model.eval()
-    tokenizer.padding_side = "left"
+    configure_causal_lm_tokenizer(tokenizer)
 
     raw = load_dataset("openai/gsm8k", "main", split="test", cache_dir=dataset_cache)
     n = len(raw) if max_samples < 0 else min(max_samples, len(raw))
@@ -358,6 +352,7 @@ def main() -> None:
     args = parser.parse_args()
 
     set_seed(args.seed)
+    maybe_disable_cudnn_sdp()
     model_path = _resolve_local_model_dir(Path(args.model_path))
     output_dir = resolve_repo_path(args.output_dir)
     dataset_cache = str(resolve_repo_path(args.dataset_cache_dir))
@@ -375,6 +370,7 @@ def main() -> None:
             _ensure_pad_token(build_tok)
         except ValueError:
             build_tok = AutoTokenizer.from_pretrained(args.hub_model_id, trust_remote_code=True)
+            configure_causal_lm_tokenizer(build_tok)
             _ensure_pad_token(build_tok)
         _ensure_eos_token_string(build_tok)
         train_ds = _build_prompt_completion_dataset("train", dataset_cache, max_train, build_tok)
@@ -389,6 +385,7 @@ def main() -> None:
         n_pad_added = _ensure_pad_token(tokenizer)
     except ValueError:
         tokenizer = AutoTokenizer.from_pretrained(args.hub_model_id, trust_remote_code=True)
+        configure_causal_lm_tokenizer(tokenizer)
         n_pad_added = _ensure_pad_token(tokenizer)
     _ensure_eos_token_string(tokenizer)
 
@@ -397,7 +394,7 @@ def main() -> None:
         model_path,
         args.hub_model_id,
         torch_dtype=torch_dtype,
-        attn_implementation=_flash_attn_impl(),
+        attn_implementation=resolve_attn_implementation(None),
     )
     if n_pad_added > 0:
         model.resize_token_embeddings(len(tokenizer))
@@ -446,6 +443,7 @@ def main() -> None:
             n_pad_eval = _ensure_pad_token(eval_tok)
         except ValueError:
             eval_tok = AutoTokenizer.from_pretrained(args.hub_model_id, trust_remote_code=True)
+            configure_causal_lm_tokenizer(eval_tok)
             n_pad_eval = _ensure_pad_token(eval_tok)
         _ensure_eos_token_string(eval_tok)
         metrics = _eval_gsm8k_boxed(

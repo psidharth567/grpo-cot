@@ -14,7 +14,7 @@ export PYTHONPATH="${REPO_ROOT}/src"
 # Stage 1/2 schedule is inherited from BASE_CONFIG:
 #   - length_penalty_lambda (stage 1)
 #   - stage2_length_penalty_lambda (stage 2)
-#   - stage2_start_epoch
+#   - stage2_start_step
 
 BASE_CONFIG="${BASE_CONFIG:-configs/grpo_llama32_3b_bf16.yaml}"
 ACCELERATE_CONFIG="${ACCELERATE_CONFIG:-configs/accelerate_ddp_4gpu.yaml}"

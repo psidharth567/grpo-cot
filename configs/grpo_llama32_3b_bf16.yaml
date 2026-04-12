@@ -1,29 +1,47 @@
 # Baseline GRPO experiment (paths are relative to storage.cache_dir unless absolute).
+# See src/hackable/config.py (dataclasses), src/hackable/objectives.py (token_grpo kwargs),
+# and trl.GRPOConfig for additional grpo: keys not listed below.
+
 model:
   name: meta-llama/Llama-3.2-3B-Instruct
   trust_remote_code: false
+  # flash_attention_2 (aliases: flash_attn, flash). Requires the flash-attn package + compatible GPU.
+  attn_implementation: flash_attn
+  load_in_4bit: false
+  use_lora_adapters: false
+  lora_r: 16
+  lora_alpha: 16
+  lora_dropout: 0.0
 
 trainer:
   output_dir: artifacts/runs/grpo-llama32-3b
   run_name: grpo-llama32-3b
-  num_train_epochs: 1.0
+  num_train_epochs: 2
   max_steps: -1
+  # Larger batch improves matmul occupancy if VRAM allows; global generation batch must stay divisible by num_generations.
+  # per_device_train_batch_size: 2
   per_device_train_batch_size: 1
   gradient_accumulation_steps: 8
   learning_rate: 1.0e-6
+  # Raise (e.g. 10–50) to cut W&B / host overhead; keep 1 for dense debugging logs.
   logging_steps: 1
   save_steps: 200
   save_total_limit: 3
   permanent_checkpoint_steps: 300
   permanent_checkpoint_dir: checkpoints/permanent
   bf16: true
+  seed: 42
   shuffle_dataset: false
   report_to: wandb
+  optim: adamw_torch
   warmup_steps: 20
+  # false is much faster if you have headroom (GRPO + long completions is VRAM-heavy).
   gradient_checkpointing: true
   max_grad_norm: 1.0
   lr_scheduler_type: cosine
   lr_scheduler_kwargs: {}
+  sanity_log_examples: 8
+  sanity_log_max_chars: 300
 
 data:
   provider: gsm8k_math_curriculum
@@ -37,34 +55,106 @@ generation:
   temperature: 0.9
   top_p: 0.95
 
+# token_grpo objective (src/hackable/objectives.py). Use class_path to swap in a custom objective.
 objective:
   name: token_grpo
+  class_path: null
   kwargs:
     reward_mode: weighted_length_penalty
     enable_length_penalty: true
-    length_penalty_lambda: 0.1
+    enable_token_utilisation_reward: false
     correctness_weight: 1.0
+    length_penalty_lambda: 0.1
+    # Two-stage λ (weighted mode only). Mutually exclusive with length_penalty_schedule_*.
+    stage2_length_penalty_lambda: null
+    stage2_start_step: null
+    # Linear λ schedule (weighted mode only): ramp between fractions of total optimizer steps (TrainerState.max_steps).
+    # Set all four schedule keys, or all null. Mutually exclusive with stage2_*.
+    length_penalty_schedule_min: 0.0
+    length_penalty_schedule_max: 0.1
+    length_penalty_schedule_begin_ratio: 0.25
+    length_penalty_schedule_end_ratio: 0.6
+    length_penalty_interaction: correctness_length
     strict_format_gate: true
+    non_strict_penalty: -1.0
 
+# Per-reward kwargs (see src/hackable/reward_plugins.py). train_grpo fills defaults for length_penalty_reward
+# when it is in objective.reward_names().
 rewards:
   kwargs:
     length_penalty_reward:
       group_size: 4
+      # Defaults applied in train_grpo if omitted: tokenizer_name=model.name, cache_dir=storage models dir.
+      tokenizer_name: null
+      cache_dir: null
+      trust_remote_code: false
+    # Used only when enable_token_utilisation_reward: true
+    # token_utilisation_reward:
+    #   results_jsonl_path: cache/artifacts/eval/zeroshot.jsonl
 
 # Multiply KL on tokens inside <redacted_thinking>...</redacted_thinking> (inner body) by this weight.
 # 1.0 = default TRL behavior; 0.0 = no KL penalty on those tokens (policy loss still applies everywhere).
 thinking_kl:
-  inner_kl_weight: 1.0
+  inner_kl_weight: 0.0
 
-# TRL GRPO-specific flags (see GRPOConfig). When thinking_kl.inner_kl_weight != 1 and beta != 0,
-# train_grpo.py forces use_liger_kernel: false.
+# TRL GRPOConfig overrides (merged in src/train_grpo._build_grpo_config after trainer/generation fields).
+# Trainer-controlled keys (lr, batch, generations, temperature, …) are set under trainer/generation; any duplicate
+# key here would override those. See trl.GRPOConfig for the full list of supported fields.
 grpo:
+  # Throughput: keep CPUs feeding the GPU while generation / reward run.
+  dataloader_num_workers: 4
+  dataloader_pin_memory: true
+  dataloader_persistent_workers: true
+  dataloader_prefetch_factor: 4
   beta: 0.001
   loss_type: grpo
   importance_sampling_level: token
   use_liger_kernel: false
+  # PPO / GRPO policy. num_iterations>1 reuses one generation block for multiple policy updates (less decode / step).
+  num_iterations: 1
+  epsilon: 0.2
+  epsilon_high: 0.2
+  delta: null
+  # Generation cadence: use either steps_per_generation OR generation_batch_size (TRL forbids both).
+  # steps_per_generation: 1
+  # generation_batch_size: 4
+  # Reference model / KL
+  sync_ref_model: false
+  ref_model_mixup_alpha: 0.6
+  ref_model_sync_steps: 512
+  use_bias_correction_kl: false
+  # Rewards / advantages
+  scale_rewards: true
+  reward_weights: null
+  # TRL: only sum_then_normalize | normalize_then_sum (not "sum").
+  multi_objective_aggregation: sum_then_normalize
+  mask_truncated_completions: false
+  # Masking / entropy
+  top_entropy_quantile: 1.0
+  off_policy_mask_threshold: null
+  # Logging (TRL)
+  log_completions: false
+  num_completions_to_print: null
+  log_unique_prompts: false
+  log_completions_hub_repo: null
+  # vLLM / alternative generation (defaults off)
+  use_vllm: false
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.9
+  vllm_tensor_parallel_size: 1
+  vllm_importance_sampling_correction: false
+  # Misc
+  ds3_gather_for_generation: true
+  pad_to_multiple_of: null
+  top_k: null
+  min_p: null
+  repetition_penalty: 1.0
 
 storage:
-  cache_dir: cache
+  cache_dir: /home/llmteam/reasoning/neuralese/cache
 
-auth: {}
+auth:
+  hf_api_key: null
+  wandb_api_key: null
+  hf_api_key_env: HF_TOKEN
+  wandb_api_key_env: WANDB_API_KEY
