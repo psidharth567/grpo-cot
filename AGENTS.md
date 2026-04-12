@@ -41,13 +41,23 @@ Within a run directory, use:
 
 - `src/train_grpo.py`: main GRPO training entrypoint.
 - `src/sft_gsm8k_boxed.py`: SFT baseline for boxed-only GSM8K.
-- `src/eval_*.py`: evaluation entrypoints.
+- `src/eval_*.py`: evaluation entrypoints (GSM8K sweep/zeroshot, math Level 1, permanent checkpoints, truncated thinking).
 - `src/hackable/config.py`: YAML dataclasses.
 - `src/hackable/paths.py`: canonical storage layout helpers.
-- `src/hackable/data_plugins.py`: dataset providers.
+- `src/hackable/data_plugins.py`: dataset providers; HF split loading and GSM8K cache repair helpers.
 - `src/hackable/reward_plugins.py`: reward functions.
-- `src/hackable/objectives.py`: reward combination logic.
+- `src/hackable/objectives.py`: reward combination logic (e.g. token GRPO, length-penalty schedules).
 - `src/hackable/permanent_checkpoint_callback.py`: permanent checkpoint writer.
+- `src/hackable/thinking_kl_grpo_trainer.py`: `GRPOTrainer` subclass that scales the reference-policy KL term on completion tokens (see `thinking_kl_mask`).
+- `src/hackable/thinking_kl_mask.py`: per-token KL multiplier from `thinking_inner_kl_weight` on tokens whose character span overlaps the **inner body only** between `<redacted_thinking>` and `</redacted_thinking>` (the XML-style tags themselves are not included in that span).
+
+## Thinking KL tags
+
+Prompts and completions use the exact markers **`<redacted_thinking>`** … **`</redacted_thinking>`** (substring `redacted_thinking`, not a shorter tag). Optional KL masking scales KL on tokens overlapping the inner reasoning text only; everywhere else KL uses weight `1.0`. Configure via `thinking_kl.inner_kl_weight` in experiment YAML (`1.0` = default TRL behavior).
+- `src/hackable/attn_utils.py`: default attention (FlashAttention vs eager), optional cuDNN SDPA disable for stability.
+- `src/hackable/utils.py`: repo path helpers, `configure_causal_lm_tokenizer` (left padding for decoder-only generation).
+- `src/hackable/backends.py`: optional Liger + Transformers model/tokenizer loading.
+- `src/hackable/registry.py` / `src/hackable/interfaces.py`: plugin registration for data/rewards/objectives.
 
 ## Working Agreement
 
