@@ -57,7 +57,7 @@ Within a run directory, use:
 
 ## Thinking KL tags
 
-Completions use **`<redacted_thinking>`** … **`</redacted_thinking>`** (exact substring `redacted_thinking`). KL scaling applies to tokens whose character span overlaps the **inner body only** between those tags; the opening and closing tags are not part of that span. Elsewhere on the completion, KL uses weight `1.0`. Configure via `thinking_kl.inner_kl_weight` in experiment YAML (`1.0` = default TRL behavior).
+Completions use **`<think`** … **`</think>`**. KL scaling applies to tokens whose character span overlaps the **inner body only** between those tags; the opening and closing tags are not part of that span. Elsewhere on the completion, KL uses weight `1.0`. Configure via `thinking_kl.inner_kl_weight` in experiment YAML (`1.0` = default TRL behavior).
 
 ## Working Agreement
 
